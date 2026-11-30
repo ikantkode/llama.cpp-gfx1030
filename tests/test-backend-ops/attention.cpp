@@ -1874,6 +1874,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // RDNA3_0 dedicated head-128 GQA-16 q8_0 prefill path (Q >= 192): a packed mask with finite
+    // biases and a fully-masked interior run, and the derived mask form with a hole.
+    for (int64_t kv : {512, 2048}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, true, false, 0, 0, GGML_PREC_F32,
+                            GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0, 0, 1, false, false, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 256, false, false, 0, 0, GGML_PREC_F32,
+                            GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, true, false));
+    }
+    // Multi-stream decode/verify on the same path (stream offsets in Q/K/V/dst).
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 512, 8, true, false, 0, 0, GGML_PREC_F32,
+                        GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+
     // Small head sizes can need fewer threads than the default scalar Vulkan workgroup.
     for (int h : {8, 16}) {
         for (int nb : {1, 5}) {
