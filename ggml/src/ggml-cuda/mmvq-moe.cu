@@ -7,11 +7,62 @@
 #include "mmvq-vecdot.cuh"
 #include "mmvq.cuh"
 #include "moe-expert-cache.h"
+#include "moe-cpu-pool.h"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
 #include <algorithm>
 #include <cstdint>
+
+static __device__ __forceinline__ void mul_mat_vec_q_moe_red_dst_step(
+        const ggml_cuda_mm_fusion_args_device & fusion,
+        const float * __restrict__              dst,
+        const uint32_t                          stride_channel_dst,
+        const uint32_t                          nchannels_dst,
+        const int                               row0,
+        const int                               rows_valid) {
+    int * cnt = fusion.red_cnt + blockIdx.x;
+    __threadfence();
+    int prev = 0;
+    if (threadIdx.x == 0) {
+        prev = atomicAdd(cnt, 1);
+    }
+    prev = ggml_cuda_shfl(prev, 0, 32);
+    if (prev == (int) nchannels_dst - 1) {
+        __threadfence();
+        if ((int) threadIdx.x < rows_valid) {
+            const int   r  = row0 + threadIdx.x;
+            const float s0 = fusion.red_scale != nullptr ? fusion.red_scale[0] : 1.0f;
+            const float * ws_e = fusion.red_wscale;
+            const bool    ws_by_id = fusion.red_wscale_per_expert;
+            auto wscale_at = [&](int e) -> float {
+                if (ws_e == nullptr) return 1.0f;
+                if (!ws_by_id) return ws_e[0];
+                const int32_t id = fusion.red_ids[e*fusion.red_ids_stride];
+                return id >= 0 ? ws_e[id] : 1.0f;
+            };
+            if (!fusion.red_contract) {
+#pragma clang fp contract(off)
+                float sum = ((GGML_CUDA_NT_LOAD(&dst[r]) * wscale_at(0)) * s0) * fusion.red_w[0];
+                for (int e = 1; e < (int) nchannels_dst; ++e) {
+                    const float s = fusion.red_scale != nullptr ? fusion.red_scale[e] : 1.0f;
+                    sum += ((GGML_CUDA_NT_LOAD(&dst[e*stride_channel_dst + r]) * wscale_at(e)) * s) * fusion.red_w[e];
+                }
+                fusion.red_dst[r] = sum;
+            } else {
+                float sum = ((GGML_CUDA_NT_LOAD(&dst[r]) * wscale_at(0)) * s0) * fusion.red_w[0];
+                for (int e = 1; e < (int) nchannels_dst; ++e) {
+                    const float s = fusion.red_scale != nullptr ? fusion.red_scale[e] : 1.0f;
+                    sum += ((GGML_CUDA_NT_LOAD(&dst[e*stride_channel_dst + r]) * wscale_at(e)) * s) * fusion.red_w[e];
+                }
+                fusion.red_dst[r] = sum;
+            }
+        }
+        if (threadIdx.x == 0) {
+            *cnt = 0;
+        }
+    }
+}
 
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
@@ -94,19 +145,24 @@ static __global__ void mul_mat_vec_q_moe(
         return;
     }
 
+    const int rows_left  = row0 < (int) nrows_x ? (int) nrows_x - row0 : 0;
+    const int rows_valid = rows_left < c_rows_per_block ? rows_left : c_rows_per_block;
+
     ggml_cuda_pdl_sync();
     // The shared-expert lane reads its own table at channel 0; its routing id is not in `ids`,
     // so the cache slot lookup and the UVA cold seam apply to the routed lanes only.
     const int32_t raw_id = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
     if (raw_id < 0) {
-        // a negative id skips the slot (#26631, upstream d27064223): its dst rows are zero and no expert
-        // table is read for it.  The fused MoE cascade (the fused reduction / the GLU q8_1 publish) is the
-        // delivery's own graph shape, which never emits an id of -1 for either raw_id or raw_gate_id.  Both
-        // must stay non-negative when glu_q8 is armed: this return (and the symmetric raw_gate_id < 0 guard
-        // below) happens before the glu_q8 publish/counter update, so a negative id would leave its counter
-        // stuck.  The plain MUL_MAT_ID dst is what this guard owns.
+        // A negative id skips the slot: its dst rows are zero and no expert table is read.
+        // When red_dst is armed, still participate in the red_cnt barrier so *cnt reaches
+        // nchannels_dst and resets to 0; wait_acc_kernel recomputes red_dst after CPU rows.
         if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
             dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = 0.0f;
+        }
+        if constexpr (has_fusion) {
+            if (warp_size == 32 && fusion.red_dst != nullptr && !shared_expert) {
+                mul_mat_vec_q_moe_red_dst_step(fusion, dst, stride_channel_dst, nchannels_dst, row0, rows_valid);
+            }
         }
         return;
     }
@@ -164,8 +220,6 @@ static __global__ void mul_mat_vec_q_moe(
     // past the expert's last row -- into the next expert, and off the end of the tensor for the last
     // expert of the last host tensor (a cold read sources the pinned master in place).  Clamping the item
     // count skips them and leaves the valid-row accumulation order unchanged.
-    const int rows_left  = row0 < (int) nrows_x ? (int) nrows_x - row0 : 0;
-    const int rows_valid = rows_left < c_rows_per_block ? rows_left : c_rows_per_block;
     const int n_items    = rows_valid * blocks_per_row_x;
     const int n_groups = warp_size / (qi/vdr);
     const int kqs      = vdr * (threadIdx.x % (qi/vdr));
@@ -303,57 +357,7 @@ static __global__ void mul_mat_vec_q_moe(
     // last one sums the block's rows over the experts as moe_weighted_reduction does (same order, same expression).
     if constexpr (has_fusion) {
         if (warp_size == 32 && fusion.red_dst != nullptr && !shared_expert) {
-            int * cnt = fusion.red_cnt + blockIdx.x;
-            __threadfence();
-            int prev = 0;
-            if (threadIdx.x == 0) {
-                prev = atomicAdd(cnt, 1);
-            }
-            prev = ggml_cuda_shfl(prev, 0, 32);
-            if (prev == (int) nchannels_dst - 1) {
-                __threadfence();
-                if ((int) threadIdx.x < rows_valid) {
-                    const int   r  = row0 + threadIdx.x;
-                    const float s0 = fusion.red_scale != nullptr ? fusion.red_scale[0] : 1.0f;
-                    // The down matmul's own weight scale, when it has one (issue #408): the graph applies it as an
-                    // in-place post-pass over this launch's output, so the fold applies it here, BEFORE the graph's
-                    // MUL by the routing weight -- each product rounds on its own, exactly as `dst *= scale` followed
-                    // by the MUL node does.  Per-tensor broadcasts; per-expert indexes by the RAW expert id (a skipped
-                    // slot, id < 0, reads 1.0 and its dst row is zero anyway).  A launch without a scale reads
-                    // ws == 1.0f, whose product is exact, so the scale-free arithmetic is unchanged bit for bit.
-                    const float * ws_e = fusion.red_wscale;
-                    const bool    ws_by_id = fusion.red_wscale_per_expert;
-                    auto wscale_at = [&](int e) -> float {
-                        if (ws_e == nullptr) return 1.0f;
-                        if (!ws_by_id) return ws_e[0];
-                        const int32_t id = fusion.red_ids[e*fusion.red_ids_stride];
-                        return id >= 0 ? ws_e[id] : 1.0f;
-                    };
-                    // This sum must be moe_weighted_reduction's own order AND expression: contracted, HIP clang
-                    // turns `sum + (x * scale) * w` into an fma and the fold stops matching the graph's MUL + ADD
-                    // chain (KLD 0.0021 against it on Qwen3-30B-A3B decode).  fusion.red_contract
-                    // (GGML_CUDA_MWR_EXACT=0) is the pre-r324 sum, and it contracts the standalone kernels too.
-                    if (!fusion.red_contract) {
-#pragma clang fp contract(off)
-                        float sum = ((GGML_CUDA_NT_LOAD(&dst[r]) * wscale_at(0)) * s0) * fusion.red_w[0];
-                        for (int e = 1; e < (int) nchannels_dst; ++e) {
-                            const float s = fusion.red_scale != nullptr ? fusion.red_scale[e] : 1.0f;
-                            sum += ((GGML_CUDA_NT_LOAD(&dst[e*stride_channel_dst + r]) * wscale_at(e)) * s) * fusion.red_w[e];
-                        }
-                        fusion.red_dst[r] = sum;
-                    } else {
-                        float sum = ((GGML_CUDA_NT_LOAD(&dst[r]) * wscale_at(0)) * s0) * fusion.red_w[0];
-                        for (int e = 1; e < (int) nchannels_dst; ++e) {
-                            const float s = fusion.red_scale != nullptr ? fusion.red_scale[e] : 1.0f;
-                            sum += ((GGML_CUDA_NT_LOAD(&dst[e*stride_channel_dst + r]) * wscale_at(e)) * s) * fusion.red_w[e];
-                        }
-                        fusion.red_dst[r] = sum;
-                    }
-                }
-                if (threadIdx.x == 0) {
-                    *cnt = 0;
-                }
-            }
+            mul_mat_vec_q_moe_red_dst_step(fusion, dst, stride_channel_dst, nchannels_dst, row0, rows_valid);
         }
     }
 
@@ -429,8 +433,12 @@ void mul_mat_vec_q_moe_launch(
     // too (without it the fused kernel would index the compact gate arena with a cold (host) expert id).
     void *  cold_base  = nullptr;
     int64_t n_res_cold = 0;
+    size_t  cold_channel_bytes = 0;
+    size_t  cold_row_bytes     = 0;
     void *  cold_gate_base     = nullptr;
     int64_t cold_gate_n_res    = 0;
+    size_t  cold_gate_channel_bytes = 0;
+    size_t  cold_gate_row_bytes     = 0;
     if (moe_cache_enabled()) {
         (void) moe_cache_get_cold(vx, &cold_base, &n_res_cold, &cold_channel_bytes, &cold_row_bytes);
         if (fusion.gate != nullptr) {
@@ -440,6 +448,7 @@ void mul_mat_vec_q_moe_launch(
     }
     GGML_ASSERT(fusion.gate == nullptr || fusion.gate_ids != nullptr);
     // The kernel indexes in type-block units; the cold geometry is reported in bytes.
+    const size_t   ts = ggml_type_size(type);
     const uint32_t cold_channel_stride      = cold_channel_bytes      > 0 ? (uint32_t) (cold_channel_bytes      / ts) : 0;
     const uint32_t cold_row_stride          = cold_row_bytes          > 0 ? (uint32_t) (cold_row_bytes          / ts) : 0;
     const uint32_t cold_gate_channel_stride = cold_gate_channel_bytes > 0 ? (uint32_t) (cold_gate_channel_bytes / ts) : 0;
@@ -541,11 +550,81 @@ void mul_mat_vec_q_moe_launch(
             launch(rpb_c, std::false_type{});
         }
     };
+    // CPU-miss expert pool (Q4_K, Q6_K, Q8_0, IQ3_S, IQ2_S): when active on this overflow table, bracket
+    // mul_mat_vec_q_moe with the 1-block mapped-memory publish and wait-and-accumulate kernels so
+    // host AVX2/scalar workers compute CPU-delegated misses concurrently with GPU VRAM-hit experts.
+    moe_cpu_pool_launch_ctx cpu_lctx{};
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+                  type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S) {
+        if (moe_cpu_pool_any_active() && moe_cache_enabled()) {
+            const bool expect_glu = (fusion.gate != nullptr);
+            const bool unsupported_glu_mod = expect_glu &&
+                (fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                 fusion.gate_scale != nullptr || fusion.x_scale_channel_dst);
+            moe_cpu_pool_table_desc up_desc{};
+            moe_cpu_pool_table_desc gate_desc{};
+            const bool have_up   = moe_cache_get_cpu_pool_table(vx, &up_desc);
+            const bool have_gate = expect_glu && moe_cache_get_cpu_pool_table(fusion.gate, &gate_desc);
+            if ((have_up && up_desc.active) || (have_gate && gate_desc.active)) {
+                if (!have_up) {
+                    moe_cpu_pool_mark_device_fault(gate_desc.device, "fused GLU active gate without up_desc");
+                } else {
+                    cpu_lctx = moe_cpu_pool_publish(
+                            up_desc,
+                            have_gate ? &gate_desc : nullptr,
+                            expect_glu,
+                            unsupported_glu_mod,
+                            vy,
+                            ncols_x,
+                            nrows_x,
+                            (uint32_t) nchannels_dst,
+                            ncols_dst,
+                            nchannels_y.z,
+                            stride_channel_y,
+                            stride_col_y,
+                            fusion.glu_op,
+                            fusion.glu_limit,
+                            (void *) stream);
+                }
+            }
+        }
+    }
+
     switch (rpb) {
         case 2:  launch_rpb(std::integral_constant<int, 2>{});  break;
         case 4:  launch_rpb(std::integral_constant<int, 4>{});  break;
         case 8:  launch_rpb(std::integral_constant<int, 8>{});  break;
         default: launch_rpb(std::integral_constant<int, 2>{});  break;
+    }
+
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+                  type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S) {
+        if (cpu_lctx.active) {
+            moe_cpu_pool_fusion_args cpu_fargs{};
+            cpu_fargs.glu_q8                = fusion.glu_q8;
+            cpu_fargs.glu_q8_stride_channel = fusion.glu_q8_stride_channel;
+            cpu_fargs.red_dst               = fusion.red_dst;
+            cpu_fargs.red_w                 = fusion.red_w;
+            cpu_fargs.red_scale             = fusion.red_scale;
+            cpu_fargs.red_wscale            = fusion.red_wscale;
+            cpu_fargs.red_ids               = fusion.red_ids;
+            cpu_fargs.red_ids_stride        = fusion.red_ids_stride;
+            cpu_fargs.red_wscale_per_expert = fusion.red_wscale_per_expert;
+            cpu_fargs.red_contract          = fusion.red_contract;
+            moe_cpu_pool_wait_and_accumulate(
+                    cpu_lctx,
+                    dst,
+                    (const float *) fusion.x_bias,
+                    (const float *) fusion.x_scale,
+                    fusion.x_scale_channel_dst,
+                    nrows_x,
+                    (uint32_t) nchannels_dst,
+                    ncols_dst,
+                    stride_channel_dst,
+                    stride_col_dst,
+                    cpu_fargs,
+                    (void *) stream);
+        }
     }
 }
 
