@@ -352,21 +352,40 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
 #define GGML_HIP_SWIZZLE_SWAP16      0x401F // XOR16 within each 32-lane group
 
 // Lanes excluded from the DPP operation (row_mask, out-of-bounds) receive a fallback value: x, or 0 when mask_fallback_is_x is false.
-template <int dpp_ctrl, int row_mask = 0xf, bool mask_fallback_is_x = true, typename T>
+template <int dpp_ctrl, int row_mask = 0xf, bool mask_fallback_is_x = true, bool bound_ctrl = true, typename T>
 static __device__ __forceinline__ T ggml_hip_dpp_update(T x) {
     static_assert(sizeof(T) == 4, "DPP updates require 32-bit values");
-    union { T t; int i; } value;
-    value.t = x;
-    const int fallback = mask_fallback_is_x ? value.i : 0;
-    value.i = __builtin_amdgcn_update_dpp(fallback, value.i, dpp_ctrl, row_mask, 0xf, true);
-    return value.t;
+    int i;
+    __builtin_memcpy(&i, &x, sizeof(i));
+    const int fallback = mask_fallback_is_x ? i : 0;
+    i = __builtin_amdgcn_update_dpp(fallback, i, dpp_ctrl, row_mask, 0xf, bound_ctrl);
+    T out;
+    __builtin_memcpy(&out, &i, sizeof(out));
+    return out;
 }
 
 template <int swizzle_mask, typename T>
 static __device__ __forceinline__ T ggml_hip_swizzle(T x) {
     static_assert(sizeof(T) == 4, "DS swizzle requires 32-bit values");
-    union { T t; int i; } value;
-    value.t = x;
-    value.i = __builtin_amdgcn_ds_swizzle(value.i, swizzle_mask);
-    return value.t;
+    int i;
+    __builtin_memcpy(&i, &x, sizeof(i));
+    i = __builtin_amdgcn_ds_swizzle(i, swizzle_mask);
+    T out;
+    __builtin_memcpy(&out, &i, sizeof(out));
+    return out;
 }
+
+#if defined(RDNA)
+template <bool only_lane0_is_used = false, bool bound_ctrl = true, typename T>
+static __device__ __forceinline__ T ggml_hip_permlanex16(T x) {
+    static_assert(sizeof(T) == 4, "permlanex16 requires 32-bit values");
+    int i;
+    __builtin_memcpy(&i, &x, sizeof(i));
+    constexpr unsigned int sel_lo = only_lane0_is_used ? 0u : 0x76543210u;
+    constexpr unsigned int sel_hi = only_lane0_is_used ? 0u : 0xfedcba98u;
+    i = __builtin_amdgcn_permlanex16(i, i, sel_lo, sel_hi, false, bound_ctrl);
+    T out;
+    __builtin_memcpy(&out, &i, sizeof(out));
+    return out;
+}
+#endif // defined(RDNA)
