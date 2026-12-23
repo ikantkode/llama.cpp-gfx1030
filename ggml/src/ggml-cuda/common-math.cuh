@@ -69,6 +69,38 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
 #endif // defined(GGML_USE_HIP)
 }
 
+#if defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4))
+#define GGML_HIP_DOT8_AVAILABLE 1
+#else
+#define GGML_HIP_DOT8_AVAILABLE 0
+#endif
+
+static __device__ __forceinline__ int ggml_cuda_sdot8(const int a, const int b, int c) {
+#if GGML_HIP_DOT8_AVAILABLE
+    return __builtin_amdgcn_sdot8(a, b, c, false);
+#else
+    GGML_UNUSED_VARS(a, b);
+    return c;
+#endif
+}
+
+static __device__ __forceinline__ uint32_t ggml_cuda_udot8(const uint32_t a, const uint32_t b, uint32_t c) {
+#if GGML_HIP_DOT8_AVAILABLE
+    return __builtin_amdgcn_udot8(a, b, c, false);
+#else
+    GGML_UNUSED_VARS(a, b);
+    return c;
+#endif
+}
+
+static __device__ __forceinline__ void ggml_hip_pack_u8_pair_to_u4(
+        const uint32_t u0_s8, const uint32_t u1_s8, uint32_t & yh, uint32_t & yl) {
+    const uint32_t u0 = u0_s8 ^ 0x80808080u;
+    const uint32_t u1 = u1_s8 ^ 0x80808080u;
+    yh = ((u0 >> 4) & 0x0F0F0F0Fu) | (u1 & 0xF0F0F0F0u);
+    yl = (u0 & 0x0F0F0F0Fu) | ((u1 & 0x0F0F0F0Fu) << 4);
+}
+
 static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const float v, const float u) {
     acc += v*u;
 }

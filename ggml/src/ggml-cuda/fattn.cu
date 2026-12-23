@@ -76,6 +76,7 @@ void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, 
 
 DECL_FATTN_MASK(1);
 DECL_FATTN_MASK(2);
+DECL_FATTN_MASK(3);
 DECL_FATTN_MASK(4);
 DECL_FATTN_MASK(8);
 DECL_FATTN_MASK(16);
@@ -1167,7 +1168,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
-        if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+        const bool rdna2_qkv_fa = GGML_CUDA_CC_IS_RDNA2(cc) &&
+            K->ne[1] >= 512 &&
+            (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256) &&
+            (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q4_1) &&
+            (V->type == GGML_TYPE_F16 || V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q4_1) &&
+            ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+        if (rdna2_qkv_fa) {
+            if (Q->ne[1] <= 2) {
+                return BEST_FATTN_KERNEL_VEC;
+            }
+        } else if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
             if (Q->ne[1] == 1) {
                 if (!gqa_opt_applies) {
                     return BEST_FATTN_KERNEL_VEC;
