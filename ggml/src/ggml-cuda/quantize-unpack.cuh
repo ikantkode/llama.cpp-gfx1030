@@ -94,6 +94,25 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
 #endif
 }
 
+#ifndef GGML_RDNA2_IQ_BITPAR
+#define GGML_RDNA2_IQ_BITPAR 1
+#endif
+
+#if defined(GGML_USE_HIP) && GGML_RDNA2_IQ_BITPAR
+// Carry-free bit-parallel two's-complement byte negation for IQ grids whose bytes are all in [1, 127].
+// Compiles on gfx1030 to v_mul_u32_u24 + v_and_b32 + v_mul_lo_u32 + v_xad_u32, eliminating __vcmpne4/__vsub4 emulation.
+static __device__ __forceinline__ int ggml_cuda_iq_negate4(const uint32_t grid, const uint32_t s4) {
+    const uint32_t m    = __ockl_mul24_u32(s4 & 0x0Fu, 0x00204081u) & 0x01010101u;
+    const uint32_t mask = m * 0xFFu;
+    return (int) ((grid ^ mask) + m);
+}
+
+static __device__ __forceinline__ uint32_t ggml_cuda_ksigns_byte(const uint8_t v) {
+    const uint32_t sv = v;
+    return sv ^ ((__popc(sv) & 1u) << 7);
+}
+#endif
+
 static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     // v is a 7 bit int, with the 8th sign being encodable as popcnt
     // with xor we can "correct" the bit instead of having to mask
