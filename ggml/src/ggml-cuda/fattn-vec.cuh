@@ -69,7 +69,11 @@ static __global__ void flash_attn_ext_vec(
                   s21,  s22,  s23,
                   ne31, ne32, ne33,
                   s31,  s32,  s33);
+#if defined(GGML_USE_HIP)
+        __builtin_trap();
+#else
         NO_DEVICE_CODE;
+#endif
         return;
     }
 
@@ -79,11 +83,13 @@ static __global__ void flash_attn_ext_vec(
     constexpr int cpy_ne = cpy_nb / 4;
 
 #ifdef GGML_USE_HIP
-#ifdef RDNA
+#ifdef RDNA2
+    constexpr int nthreads_KQ_q = bias_indexed && type_K == GGML_TYPE_F8_E4M3 ? 16 : (D >= 256 ? 8 : 4);
+#elif defined(RDNA)
     constexpr int nthreads_KQ_q = bias_indexed && type_K == GGML_TYPE_F8_E4M3 ? 16 : 2;
 #else
     constexpr int nthreads_KQ_q = type_K == GGML_TYPE_F8_E4M3 && D == 256 && ncols == 2 ? 16 : 4;
-#endif // RDNA
+#endif // RDNA2 / RDNA
     constexpr int nthreads_V_q  = (D/4 < 32 ? D/4 : 32);
 #else
     constexpr int nthreads_KQ_q = (D/4 < 32 ? D/4 : 32);
@@ -146,13 +152,17 @@ static __global__ void flash_attn_ext_vec(
     }
 
     // Convert Q to float2 (f16 K) or q8_1 (quantized K) and store in registers:
+    constexpr int Q_reg_cols  = Q_q8_1 ? 1 : ncols;
+    constexpr int Q_reg_elems = Q_q8_1 ? 1 : (D/2)/nthreads_KQ;
+    constexpr int Q_q8_cols   = Q_q8_1 ? ncols : 1;
+    constexpr int Q_q8_elems  = Q_q8_1 ? (1 > int(D/(sizeof(int)*nthreads_KQ)) ? 1 : int(D/(sizeof(int)*nthreads_KQ))) : 1;
 #ifdef V_DOT2_F32_F16_AVAILABLE
-    half2  Q_reg[ncols][(D/2)/nthreads_KQ]; // Will be initialized completely.
+    half2  Q_reg[Q_reg_cols][Q_reg_elems]; // Will be initialized completely.
 #else
-    __align__(16) float2 Q_reg[ncols][(D/2)/nthreads_KQ] = {{{0.0f, 0.0f}}}; // May be only partially initialized.
+    __align__(16) float2 Q_reg[Q_reg_cols][Q_reg_elems] = {{{0.0f, 0.0f}}}; // May be only partially initialized.
 #endif // V_DOT2_F32_F16_AVAILABLE
-    int    Q_i32[ncols][1 > D/(sizeof(int)*nthreads_KQ) ? 1 : D/(sizeof(int)*nthreads_KQ)];
-    float2  Q_ds[ncols][1 > D/(sizeof(int)*nthreads_KQ) ? 1 : D/(sizeof(int)*nthreads_KQ)];
+    int    Q_i32[Q_q8_cols][Q_q8_elems];
+    float2  Q_ds[Q_q8_cols][Q_q8_elems];
 
     ggml_cuda_pdl_sync();
     if constexpr (Q_q8_1) {
@@ -160,34 +170,32 @@ static __global__ void flash_attn_ext_vec(
         for (int j0 = 0; j0 < ncols; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
 
-            if (j0 + nwarps > ncols && j >= ncols) {
-                break;
-            }
+            if (j0 + nwarps <= ncols || j < ncols) {
+                // Reuse KQ as temporary storage for converting Q to q8_1:
+                int    * tmp_q_i32 = (int    *) &KQ[j*D];
+                float2 * tmp_q_ds  = (float2 *) (tmp_q_i32 + D/sizeof(int));
 
-            // Reuse KQ as temporary storage for converting Q to q8_1:
-            int    * tmp_q_i32 = (int    *) &KQ[j*D];
-            float2 * tmp_q_ds  = (float2 *) (tmp_q_i32 + D/sizeof(int));
-
-            // Set memory to zero if out of bounds:
-            if (ncols > 1 && ic0 + j >= int(ne01.z)) {
+                // Set memory to zero if out of bounds:
+                if (ncols > 1 && ic0 + j >= int(ne01.z)) {
 #pragma unroll
-                for (int i0 = 0; i0 < int(D/sizeof(int)); i0 += WARP_SIZE) {
-                    const int i = i0 + threadIdx.x;
+                    for (int i0 = 0; i0 < int(D/sizeof(int)); i0 += WARP_SIZE) {
+                        const int i = i0 + threadIdx.x;
 
-                    if (i0 + WARP_SIZE <= int(D/sizeof(int)) || i < int(D/sizeof(int))) {
-                        tmp_q_i32[i] = 0;
+                        if (i0 + WARP_SIZE <= int(D/sizeof(int)) || i < int(D/sizeof(int))) {
+                            tmp_q_i32[i] = 0;
+                        }
                     }
-                }
-                if (threadIdx.x < D/QK8_1) {
-                    tmp_q_ds[threadIdx.x] = make_float2(0.0f, 0.0f);
-                }
-            } else {
-                const float * Q_f = (const float *) (Q + j*s01);
-                constexpr int nthreads_quantize = D/sizeof(int) < WARP_SIZE ? D/sizeof(int) : WARP_SIZE;
+                    if (threadIdx.x < D/QK8_1) {
+                        tmp_q_ds[threadIdx.x] = make_float2(0.0f, 0.0f);
+                    }
+                } else {
+                    const float * Q_f = (const float *) (Q + j*s01);
+                    constexpr int nthreads_quantize = D/sizeof(int) < WARP_SIZE ? D/sizeof(int) : WARP_SIZE;
 #pragma unroll
-                for (int i0 = 0; i0 < int(D/sizeof(int)); i0 += nthreads_quantize) {
-                    quantize_q8_1_to_shared<float2, nthreads_quantize>
-                        (Q_f + i0*sizeof(int), scale, tmp_q_i32 + i0, tmp_q_ds + i0/QI8_1);
+                    for (int i0 = 0; i0 < int(D/sizeof(int)); i0 += nthreads_quantize) {
+                        quantize_q8_1_to_shared<float2, nthreads_quantize>
+                            (Q_f + i0*sizeof(int), scale, tmp_q_i32 + i0, tmp_q_ds + i0/QI8_1);
+                    }
                 }
             }
         }
@@ -303,7 +311,11 @@ static __global__ void flash_attn_ext_vec(
 
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
-                float sum = vec_dot_KQ(K_row, Q_reg[j], Q_i32[j], Q_ds[j]);
+                float sum = vec_dot_KQ(
+                    K_row,
+                    Q_q8_1 ? (const void *) Q_reg[0] : (const void *) Q_reg[j],
+                    Q_q8_1 ? (const int  *) Q_i32[j] : (const int  *) Q_i32[0],
+                    Q_q8_1 ? (const void *) Q_ds[j]  : (const void *) Q_ds[0]);
                 sum = warp_reduce_sum<nthreads_KQ>(sum);
 
                 if (use_logit_softcap) {
@@ -421,32 +433,28 @@ static __global__ void flash_attn_ext_vec(
         const float sink = sinks[head];
 
 #pragma unroll
-        for (int j0 = 0; j0 < ncols; j0 += nwarps) {
-            const int j = j0 + threadIdx.y;
+        for (int j = 0; j < ncols; ++j) {
+            if (int(threadIdx.y) == (j % nwarps)) {
+                const float kqmax_new_j = fmaxf(sink, KQ_max[j]);
+                const float KQ_max_scale = expf(KQ_max[j] - kqmax_new_j);
+                KQ_max[j] = kqmax_new_j;
 
-            if (j0 + nwarps > ncols && j >= ncols) {
-                break;
-            }
-
-            const float kqmax_new_j = fmaxf(sink, KQ_max[j]);
-            const float KQ_max_scale = expf(KQ_max[j] - kqmax_new_j);
-            KQ_max[j] = kqmax_new_j;
-
-            KQ_sum[j] = KQ_sum[j]*KQ_max_scale + (threadIdx.x == 0 ? expf(sink - KQ_max[j]) : 0.0f);
+                KQ_sum[j] = KQ_sum[j]*KQ_max_scale + (threadIdx.x == 0 ? expf(sink - KQ_max[j]) : 0.0f);
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
-            const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale, KQ_max_scale);
+                const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale, KQ_max_scale);
 #pragma unroll
-            for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V) {
-                VKQ[j][i_VKQ_0/nthreads_V] *= KQ_max_scale_h2;
-            }
+                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V) {
+                    VKQ[j][i_VKQ_0/nthreads_V] *= KQ_max_scale_h2;
+                }
 #else
 #pragma unroll
-            for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V) {
-                VKQ[j][i_VKQ_0/nthreads_V].x *= KQ_max_scale;
-                VKQ[j][i_VKQ_0/nthreads_V].y *= KQ_max_scale;
-            }
+                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V) {
+                    VKQ[j][i_VKQ_0/nthreads_V].x *= KQ_max_scale;
+                    VKQ[j][i_VKQ_0/nthreads_V].y *= KQ_max_scale;
+                }
 #endif // V_DOT2_F32_F16_AVAILABLE
+            }
         }
     }
 
